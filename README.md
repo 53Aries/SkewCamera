@@ -50,11 +50,49 @@ pip install -r requirements.txt
 
 ### 1) Print the ChArUco board (recommended)
 
+**Option A: Use default board (190×260mm - fits A4/Letter paper)**
 - Open and print either `charuco_A4_5mm.pdf` or `charuco_Letter_5mm.pdf` depending on your paper size.
 - Print at 100% scale (Actual Size). Do not use "Fit to page". Tape the sheet flat and square to the bed.
-- You do NOT need to run `generate-board` unless you want to regenerate these PDFs yourself.
 
-Optional (regenerate PDFs yourself — requires extras):
+**Option B: Generate custom board for your bed size**
+
+For better results, especially on larger beds, generate a board sized to match your printer:
+
+```bash
+# Small bed (e.g., Ender 3 - 220×220mm):
+skew_correction.py generate-board --bed-width 220 --bed-height 220
+
+# Medium bed (e.g., Prusa MK3 - 250×210mm):
+skew_correction.py generate-board --bed-width 250 --bed-height 210
+
+# Large bed (e.g., Voron 350 - 350×350mm):
+skew_correction.py generate-board --bed-width 350 --bed-height 350
+
+# Extra large bed (e.g., 450×450mm):
+skew_correction.py generate-board --bed-width 450 --bed-height 450
+
+# Use larger squares if your camera has poor quality or lighting:
+skew_correction.py generate-board --bed-width 450 --bed-height 450 --prefer-larger-squares
+
+# Override with specific square size:
+skew_correction.py generate-board --bed-width 300 --bed-height 300 --square-size 8.0
+```
+
+The system will:
+- **Automatically optimize for sub-millimeter precision** (prefers smaller squares = more corners)
+- Calculate optimal square size and grid dimensions
+- Generate PDFs for appropriate paper sizes (A4, A3, A2, A1, etc.)
+- Save the board configuration for later use
+- Warn if your board is too large for standard paper
+
+**Tips for custom boards:**
+- **Default (smaller squares):** More corners = better precision for measuring sub-mm skew errors
+- **Use `--prefer-larger-squares`:** If your camera has focus/lighting issues or low resolution
+- Larger boards provide better coverage for skew measurement
+- Board configuration is saved to `board_config.npz` and automatically used in subsequent steps
+- Larger boards may require A3, A2, A1 or tiling multiple sheets
+
+Optional (regenerate default board):
 
 ```bash
 skew_correction.py generate-board

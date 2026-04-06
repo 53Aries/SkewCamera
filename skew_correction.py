@@ -103,12 +103,18 @@ import requests
 
 # --- Configuration Constants ---
 
-# Board geometry (identical for A4 & Letter)
-SQUARE_MM = 5.0
-SQUARES_X = 38  # columns
-SQUARES_Y = 52  # rows
-MARKER_RATIO = 0.72  # marker_length = ratio * square_length
-DICT_ID = cv.aruco.DICT_5X5_1000
+# Default board geometry (fits A4 & Letter - 190x260mm)
+DEFAULT_SQUARE_MM = 5.0
+DEFAULT_SQUARES_X = 38  # columns
+DEFAULT_SQUARES_Y = 52  # rows
+DEFAULT_MARKER_RATIO = 0.72  # marker_length = ratio * square_length
+DEFAULT_DICT_ID = cv.aruco.DICT_5X5_1000
+
+# Board size constraints
+MIN_SQUARES = 10  # Minimum squares in any dimension for reliable calibration
+MAX_SQUARES = 60  # Maximum to avoid detection issues (dict size permitting)
+MIN_SQUARE_MM = 3.0  # Smaller makes detection harder
+MAX_SQUARE_MM = 15.0  # Larger reduces coverage
 
 # Skew calibration tuning parameters
 FRAMES_PER_POSE = 4  # Min accepted frames per pose
@@ -183,6 +189,134 @@ class Camera:
     def __init__(self, camera_id: str):
         self.camera_id = camera_id
 
+
+def calculate_board_config(
+    target_width_mm: Optional[float] = None,
+    target_height_mm: Optional[float] = None,
+    square_mm: Optional[float] = None,
+    prefer_larger_squares: bool = False  # Changed default: prefer smaller for accuracy
+) -> Tuple[int, int, float]:
+    """
+    Calculate optimal ChArUco board configuration for given dimensions.
+    
+    Args:
+        target_width_mm: Desired board width (if None, uses defaults)
+        target_height_mm: Desired board height (if None, uses defaults)
+        square_mm: Fixed square size (if None, will be calculated)
+        prefer_larger_squares: If True, use larger squares (easier detection but less precision)
+                              If False (default), use smaller squares (more corners, better precision)
+    
+    Returns:
+        (squares_x, squares_y, square_mm): Optimal configuration
+    
+    Raises:
+        ValueError: If dimensions cannot produce a valid board
+    
+    Notes:
+        For sub-millimeter skew accuracy, smaller squares are generally better because:
+        - More corners = more data points for statistical averaging
+        - Higher spatial resolution for detecting local distortions
+        - Better precision through outlier rejection with more samples
+        However, squares must be large enough for reliable camera detection.
+    """
+    # If no custom dimensions, return defaults
+    if target_width_mm is None and target_height_mm is None:
+        return (DEFAULT_SQUARES_X, DEFAULT_SQUARES_Y, DEFAULT_SQUARE_MM)
+    
+    # Use defaults if only one dimension specified
+    if target_width_mm is None:
+        target_width_mm = DEFAULT_SQUARES_X * DEFAULT_SQUARE_MM
+    if target_height_mm is None:
+        target_height_mm = DEFAULT_SQUARES_Y * DEFAULT_SQUARE_MM
+    
+    # If square size is fixed, calculate number of squares
+    if square_mm is not None:
+        if not (MIN_SQUARE_MM <= square_mm <= MAX_SQUARE_MM):
+            raise ValueError(
+                f"Square size {square_mm}mm is outside valid range "
+                f"[{MIN_SQUARE_MM}, {MAX_SQUARE_MM}]mm"
+            )
+        squares_x = int(target_width_mm / square_mm)
+        squares_y = int(target_height_mm / square_mm)
+    else:
+        # Calculate square size to fit dimensions
+        # Try different square sizes to find best fit
+        best_config = None
+        best_score = -1
+        
+        square_range = np.linspace(MIN_SQUARE_MM, MAX_SQUARE_MM, 50)
+        if prefer_larger_squares:
+            square_range = square_range[::-1]  # Try larger squares first
+        
+        for test_square in square_range:
+            test_x = int(target_width_mm / test_square)
+            test_y = int(target_height_mm / test_square)
+            
+            # Check if valid
+            if (MIN_SQUARES <= test_x <= MAX_SQUARES and 
+                MIN_SQUARES <= test_y <= MAX_SQUARES):
+                # Score based on how well it fills the target and square size
+                actual_width = test_x * test_square
+                actual_height = test_y * test_square
+                coverage = (actual_width / target_width_mm) * (actual_height / target_height_mm)
+                
+                # Scoring strategy:
+                # For precision: prefer more corners (smaller squares) with good coverage
+                # For reliability: prefer larger squares
+                num_corners = (test_x - 1) * (test_y - 1)
+                
+                if prefer_larger_squares:
+                    # Prioritize larger squares for easier detection
+                    score = coverage * test_square
+                else:
+                    # Prioritize more corners for better precision
+                    # Balance: want many corners but not too small (detection reliability)
+                    # Penalize squares below 6mm (getting too small for most cameras)
+                    reliability_factor = 1.0 if test_square >= 6.0 else 0.5
+                    score = coverage * num_corners * reliability_factor
+                
+                if score > best_score:
+                    best_score = score
+                    best_config = (test_x, test_y, test_square)
+        
+        if best_config is None:
+            raise ValueError(
+                f"Cannot create valid board for {target_width_mm}x{target_height_mm}mm. "
+                f"Try adjusting dimensions or specifying square size manually."
+            )
+        
+        squares_x, squares_y, square_mm = best_config
+    
+    # Validate final configuration
+    if squares_x < MIN_SQUARES or squares_y < MIN_SQUARES:
+        raise ValueError(
+            f"Board too small: {squares_x}x{squares_y} squares. "
+            f"Minimum {MIN_SQUARES} squares per dimension required. "
+            f"Try larger dimensions or smaller squares."
+        )
+    
+    if squares_x > MAX_SQUARES or squares_y > MAX_SQUARES:
+        raise ValueError(
+            f"Board too large: {squares_x}x{squares_y} squares. "
+            f"Maximum {MAX_SQUARES} squares per dimension. "
+            f"Try smaller dimensions or larger squares."
+        )
+    
+    actual_width = squares_x * square_mm
+    actual_height = squares_y * square_mm
+    print(f"[info] Calculated board: {squares_x}x{squares_y} squares at {square_mm:.2f}mm")
+    print(f"[info] Actual dimensions: {actual_width:.1f}x{actual_height:.1f}mm "
+          f"(target: {target_width_mm:.1f}x{target_height_mm:.1f}mm)")
+    
+    return (squares_x, squares_y, square_mm)
+
+
+class Camera:
+    """Manages camera interactions."""
+
+    def __init__(self, camera_id: str):
+        self.camera_id = camera_id
+
     def _capture_frame(self, rotate=False):
         frame = None
 
@@ -227,11 +361,11 @@ class CharucoBoard:
 
     def __init__(
         self,
-        squares_x: int = SQUARES_X,
-        squares_y: int = SQUARES_Y,
-        square_mm: float = SQUARE_MM,
-        marker_ratio: float = MARKER_RATIO,
-        dict_id: Optional[object] = DICT_ID,  # int for predefined, str path to .npz for VE
+        squares_x: int = DEFAULT_SQUARES_X,
+        squares_y: int = DEFAULT_SQUARES_Y,
+        square_mm: float = DEFAULT_SQUARE_MM,
+        marker_ratio: float = DEFAULT_MARKER_RATIO,
+        dict_id: Optional[object] = DEFAULT_DICT_ID,  # int for predefined, str path to .npz for VE
     ):
         # If dict_id is a path to an NPZ, assume Vision Encoder mode with VE geometry
         self._npz_path: Optional[str] = None
@@ -320,23 +454,49 @@ class PDFGenerator:
     PAPER_SIZES_MM = {
         "A4": (210.0, 297.0),
         "LETTER": (215.9, 279.4),
+        "A3": (297.0, 420.0),
+        "TABLOID": (279.4, 431.8),  # 11x17 inches
+        "A2": (420.0, 594.0),
+        "A1": (594.0, 841.0),
+        "A0": (841.0, 1189.0),
     }
 
     def __init__(self, board: CharucoBoard):
         self.board = board
 
     def generate_pdfs(self) -> None:
-        """Generate and save A4 and Letter PDFs."""
+        """Generate and save PDFs for paper sizes that can fit the board."""
         img = self.board.generate_image()
         board_dims_mm = (
             self.board.squares_x * self.board.square_mm,
             self.board.squares_y * self.board.square_mm,
         )
-        print(f"Board is {board_dims_mm[0]:.1f} mm x {board_dims_mm[1]:.1f} mm")
+        print(f"[info] Board dimensions: {board_dims_mm[0]:.1f} mm x {board_dims_mm[1]:.1f} mm")
 
-        for paper_name in self.PAPER_SIZES_MM:
+        # Find paper sizes that can fit the board
+        fitting_papers = []
+        for paper_name, (pw, ph) in self.PAPER_SIZES_MM.items():
+            # Check if board fits (with small margin for borders)
+            margin = 5.0  # mm
+            if board_dims_mm[0] <= (pw - margin) and board_dims_mm[1] <= (ph - margin):
+                fitting_papers.append(paper_name)
+        
+        if not fitting_papers:
+            print("[warn] Board is too large for standard paper sizes!")
+            print("[warn] Largest standard size (A0): 841x1189mm")
+            print("[warn] Your board: {:.0f}x{:.0f}mm".format(*board_dims_mm))
+            print("[warn] Consider reducing board size or square size.")
+            print("[warn] Attempting to generate on largest available paper (will be clipped)...")
+            # Use largest paper as fallback
+            fitting_papers = ["A0"]
+        
+        # Generate PDFs for fitting paper sizes
+        for paper_name in fitting_papers:
             filename = f"charuco_{paper_name}_{int(self.board.square_mm)}mm.pdf"
-            self._img_to_pdf(img, paper_name, filename, board_dims_mm)
+            try:
+                self._img_to_pdf(img, paper_name, filename, board_dims_mm)
+            except ValueError as e:
+                print(f"[skip] {paper_name}: {e}")
 
     def _img_to_pdf(self, img: np.ndarray, paper_name: str, out_pdf: str, board_dims_mm: Tuple[float, float]) -> None:
         """Writes a single-page PDF with the board image centered."""
@@ -806,9 +966,46 @@ class SkewCalibrator:
 
 def do_generate_board(args):
     """Action for 'generate-board' command."""
-    board = CharucoBoard()
+    # Calculate board configuration based on arguments
+    if args.bed_width or args.bed_height or args.square_size:
+        squares_x, squares_y, square_mm = calculate_board_config(
+            target_width_mm=args.bed_width,
+            target_height_mm=args.bed_height,
+            square_mm=args.square_size,
+            prefer_larger_squares=args.prefer_larger_squares
+        )
+        board = CharucoBoard(squares_x=squares_x, squares_y=squares_y, square_mm=square_mm)
+    else:
+        board = CharucoBoard()
+    
+    # Save board configuration for later use
+    config = {
+        'squares_x': board.squares_x,
+        'squares_y': board.squares_y,
+        'square_mm': board.square_mm,
+    }
+    np.savez('board_config.npz', **config)
+    print(f"[info] Saved board config to board_config.npz")
+    
     pdf_gen = PDFGenerator(board)
     pdf_gen.generate_pdfs()
+
+
+def load_board_config() -> Optional[CharucoBoard]:
+    """Load board configuration from file if it exists."""
+    if os.path.exists('board_config.npz'):
+        try:
+            config = np.load('board_config.npz')
+            board = CharucoBoard(
+                squares_x=int(config['squares_x']),
+                squares_y=int(config['squares_y']),
+                square_mm=float(config['square_mm'])
+            )
+            print(f"[info] Loaded board config: {board.squares_x}x{board.squares_y} at {board.square_mm}mm")
+            return board
+        except Exception as e:
+            print(f"[warn] Could not load board_config.npz: {e}")
+    return None
 
 
 def do_capture(args):
@@ -861,7 +1058,11 @@ def do_calibrate_camera(args):
     if getattr(args, "vision_encoder", False):
         board = CharucoBoard(dict_id="ve_7x7_dict.npz")
     else:
-        board = CharucoBoard()
+        # Try to load saved board config
+        board = load_board_config()
+        if board is None:
+            print("[info] No custom board config found, using defaults")
+            board = CharucoBoard()
     calibrator = IntrinsicsCalibrator(board)
     calibrator.calibrate_from_images(args.images_glob)
 
@@ -873,7 +1074,11 @@ def do_skew(args):
     if getattr(args, "vision_encoder", False):
         board = CharucoBoard(dict_id="ve_7x7_dict.npz")
     else:
-        board = CharucoBoard()
+        # Try to load saved board config
+        board = load_board_config()
+        if board is None:
+            print("[info] No custom board config found, using defaults")
+            board = CharucoBoard()
     calibrator = SkewCalibrator(camera, moonraker, board)
     calibrator.run_skew_calibration(args.z, args.margin)
 
@@ -899,9 +1104,35 @@ def main():
     subparsers = parser.add_subparsers(dest="cmd", required=True, help="Available commands")
 
     # --- generate-board ---
-    subparsers.add_parser(
+    p_gen = subparsers.add_parser(
         "generate-board",
-        help="Generate the ChArUco board and save it as A4 and Letter PDFs."
+        help="Generate the ChArUco board and save it as A4 and Letter PDFs.",
+        description="Generate a ChArUco calibration board. By default creates a 190x260mm board. "
+                    "You can customize the size to match your printer bed."
+    )
+    p_gen.add_argument(
+        "--bed-width",
+        type=float,
+        help="Target board width in mm (e.g., 220 for a 220mm wide bed). "
+             "If omitted, uses default 190mm."
+    )
+    p_gen.add_argument(
+        "--bed-height",
+        type=float,
+        help="Target board height in mm (e.g., 220 for a 220mm deep bed). "
+             "If omitted, uses default 260mm."
+    )
+    p_gen.add_argument(
+        "--square-size",
+        type=float,
+        help=f"Fixed square size in mm (range: {MIN_SQUARE_MM}-{MAX_SQUARE_MM}mm). "
+             "If omitted, will be calculated automatically for best fit."
+    )
+    p_gen.add_argument(
+        "--prefer-larger-squares",
+        action="store_true",
+        help="Prefer larger squares (easier detection, fewer corners). "
+             "Default is smaller squares for better sub-millimeter precision."
     )
 
     # --- capture-calibration-images ---
